@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -254,18 +255,33 @@ class TianqiClient:
             self._remove_listeners.append(
                 coordinator.async_add_listener(_handle_coordinator_update)
             )
-            try:
-                if self.entry is not None:
-                    await coordinator.async_config_entry_first_refresh()
-                else:
-                    await coordinator.async_refresh()
-            except Exception:  # noqa: BLE001 - a missing minutely forecast is fine
-                if coordinator.name != "minutely":
-                    raise
-                _LOGGER.warning(
-                    "Unable to fetch minutely forecast; continuing setup without it",
-                    exc_info=True,
-                )
+
+        # Refresh all endpoints concurrently and tolerate failures. A single
+        # slow or unreachable endpoint (typically d1.weather.com.cn/dingzhi
+        # while Home Assistant is booting) used to put the whole config entry
+        # into setup_retry, leaving every entity unavailable until a restart.
+        # A failed coordinator keeps retrying on its own update interval.
+        await asyncio.gather(
+            *(
+                self._async_first_refresh(coordinator)
+                for coordinator in self.coordinators
+            ),
+            return_exceptions=True,
+        )
+
+    async def _async_first_refresh(self, coordinator: DataUpdateCoordinator) -> None:
+        """Refresh one coordinator, logging instead of raising on failure."""
+        try:
+            if self.entry is not None:
+                await coordinator.async_config_entry_first_refresh()
+            else:
+                await coordinator.async_refresh()
+        except Exception:  # noqa: BLE001 - one endpoint must not fail setup
+            _LOGGER.warning(
+                "Initial refresh of %s failed; retrying on schedule",
+                coordinator.name,
+                exc_info=True,
+            )
 
     async def async_unload(self, *args: Any) -> None:
         """Stop listening to the coordinators."""

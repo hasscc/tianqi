@@ -25,14 +25,11 @@ _R = TypeVar("_R")
 
 HTTP_TIMEOUT = aiohttp.ClientTimeout(total=60, connect=30)
 RETRY_ON_STATUS = {500, 502, 503, 504}
-DNS_ERRORS: tuple[type[BaseException], ...] = tuple(
-    filter(None, (getattr(aiohttp, "ClientConnectorDNSError", None),))
-)
 
 
 def aiohttp_retry(
-    max_retries: int = 10,
-    backoff_factor: float = 2.0,
+    max_retries: int = 2,
+    backoff_factor: float = 0.5,
     retry_on_status: set[int] | None = None,
     exceptions: tuple[type[BaseException], ...] = (aiohttp.ClientError, TimeoutError),
 ) -> Callable[
@@ -66,7 +63,11 @@ def aiohttp_retry(
                     last_exception = exc
                     if attempt == max_retries:
                         break
-                    retryable = bool(DNS_ERRORS) and isinstance(exc, DNS_ERRORS)
+                    # Connection level failures (DNS, refused, reset, connect
+                    # timeout, ...) are worth retrying too, not only 5xx.
+                    retryable = isinstance(
+                        exc, (aiohttp.ClientConnectionError, TimeoutError)
+                    )
                     if isinstance(exc, aiohttp.ClientResponseError):
                         retryable = exc.status in statuses
                     if not retryable:
