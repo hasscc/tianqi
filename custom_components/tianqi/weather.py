@@ -52,6 +52,13 @@ _LOGGER = logging.getLogger(__name__)
 _FORECAST_RETRY_INTERVAL = 60.0
 _FORECAST_RETRY_ATTEMPTS = 3
 
+_CAIYUN_HOURLY_ATTRIBUTES = (
+    "hourly_temperature",
+    "hourly_skycon",
+    "hourly_cloudrate",
+    "hourly_precipitation",
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -108,6 +115,10 @@ class WeatherEntity(BaseEntity):
     """Weather entity of a tianqi station."""
 
     _attr_should_poll = False
+    # Keep forecasts and indexes live without exceeding the recorder size limit.
+    _unrecorded_attributes = frozenset(
+        {"forecast", "indexes", "indexes_short", *_CAIYUN_HOURLY_ATTRIBUTES}
+    )
 
     added = False
 
@@ -385,22 +396,22 @@ class WeatherEntity(BaseEntity):
             forecasts.append(row)
         return forecasts
 
+    def _reset_hourly_attributes(self) -> None:
+        """Clear the caiyun hourly series before repopulating them."""
+        if not self.support_caiyun:
+            return
+        for key in _CAIYUN_HOURLY_ATTRIBUTES:
+            self._attr_extra_state_attributes[key] = []
+
     async def async_forecast_hourly(self) -> list[Forecast] | None:
         """Return the hourly forecast in native units."""
-        if self.support_caiyun:
-            for key in (
-                "hourly_temperature",
-                "hourly_skycon",
-                "hourly_cloudrate",
-                "hourly_precipitation",
-            ):
-                self._attr_extra_state_attributes.setdefault(key, [])
-
         forecasts: list[Forecast] = []
         if not await self._async_ensure_forecast_data(
             "hourlies", self.client.async_update_hourlies
         ):
+            self._reset_hourly_attributes()
             return forecasts
+        self._reset_hourly_attributes()
         for item in self.client.data.get("hourlies") or []:
             if len(forecasts) > 48:
                 break
