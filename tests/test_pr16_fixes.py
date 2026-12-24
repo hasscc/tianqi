@@ -244,7 +244,6 @@ from homeassistant.exceptions import ConfigEntryAuthFailed  # noqa: E402
 
 from custom_components.tianqi import api as tianqi_api  # noqa: E402
 from custom_components.tianqi.client import TianqiClient  # noqa: E402
-from custom_components.tianqi import weather as tianqi_weather  # noqa: E402
 from custom_components.tianqi.weather import WeatherEntity  # noqa: E402
 
 
@@ -270,17 +269,39 @@ class _FakeCoordinator:
 
 
 class _FakeClient:
-    def __init__(self, data=None, coordinators=(), caiyun=False) -> None:
+    def __init__(
+        self,
+        data=None,
+        coordinators=(),
+        caiyun=False,
+        *,
+        has_entry: bool = False,
+    ) -> None:
         self.tasks: list[asyncio.Task] = []
+        self.hass_bg_calls = 0
+        self.entry_bg_calls = 0
 
-        def _create_task(coro, name=None):
+        def _create_bg_task(coro, name=None):
+            self.hass_bg_calls += 1
+            task = asyncio.create_task(coro, name=name)
+            self.tasks.append(task)
+            return task
+
+        def _create_entry_bg_task(hass, coro, name=None):
+            assert hass is self.hass
+            self.entry_bg_calls += 1
             task = asyncio.create_task(coro, name=name)
             self.tasks.append(task)
             return task
 
         self.hass = types.SimpleNamespace(
             config=types.SimpleNamespace(location_name="demo"),
-            async_create_task=_create_task,
+            async_create_background_task=_create_bg_task,
+        )
+        self.entry = (
+            types.SimpleNamespace(async_create_background_task=_create_entry_bg_task)
+            if has_entry
+            else None
         )
         self.station_code = "demo"
         self.station_name = "Demo"
@@ -320,6 +341,11 @@ def _make_response_error(status: int) -> aiohttp.ClientResponseError:
         return aiohttp.ClientResponseError(
             request_info=None, history=(), status=status, message=""
         )
+
+
+def _make_retry_due(entity: WeatherEntity, name: str) -> None:
+    """Move the retry timestamp into the past so the next update schedules it."""
+    entity._forecast_retry_at[name] -= entity._forecast_retry_interval(name) + 1
 
 
 class TestAiohttpRetry(unittest.IsolatedAsyncioTestCase):
@@ -466,17 +492,27 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
         entity.async_write_ha_state = unittest.mock.MagicMock()
 
         await entity.async_added_to_hass()
-        await asyncio.gather(*entity._forecast_refresh_tasks.values())
 
         self.assertTrue(entity.added)
         self.assertIs(client.entities[Platform.WEATHER], entity)
+        self.assertEqual(dailies.refresh_requests, 0)
+        self.assertEqual(hourlies.refresh_requests, 0)
+        self.assertEqual(entity._forecast_refresh_tasks, {})
+        self.assertIn("dailies", entity._forecast_retry_at)
+        self.assertIn("hourlies", entity._forecast_retry_at)
+
+        _make_retry_due(entity, "dailies")
+        _make_retry_due(entity, "hourlies")
+        await entity.async_update_from_client()
+        await client.run_tasks()
+
         client.async_update_dailies.assert_not_awaited()
         client.async_update_hourlies.assert_not_awaited()
         self.assertEqual(dailies.refresh_requests, 1)
         self.assertEqual(hourlies.refresh_requests, 1)
         self.assertEqual(entity._attr_extra_state_attributes["forecast"], [])
         self.assertEqual(entity._attr_extra_state_attributes["hourly_temperature"], [])
-        entity.async_write_ha_state.assert_called_once()
+        self.assertEqual(entity.async_write_ha_state.call_count, 2)
 
     async def test_background_retry_is_throttled(self) -> None:
         dailies = _FakeCoordinator("dailies", last_update_success=False)
@@ -488,28 +524,52 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
         entity.async_write_ha_state = unittest.mock.MagicMock()
 
         await entity.async_added_to_hass()
-        await asyncio.gather(*entity._forecast_refresh_tasks.values())
         await entity.async_update_from_client()
-        self.assertEqual(dailies.refresh_requests, 1)
+        await client.run_tasks()
+        self.assertEqual(dailies.refresh_requests, 0)
 
-        # The first failure used the base delay; the next one waits twice as long.
-        entity._forecast_retry_at["dailies"] -= (
-            entity._forecast_retry_interval("dailies") + 1
-        )
+        for attempt, expected_interval in ((1, 120), (2, 240), (3, 480)):
+            _make_retry_due(entity, "dailies")
+            await entity.async_update_from_client()
+            await client.run_tasks()
+            self.assertEqual(dailies.refresh_requests, attempt)
+            self.assertEqual(entity._forecast_retry_attempts["dailies"], attempt)
+            self.assertEqual(
+                entity._forecast_retry_interval("dailies"), expected_interval
+            )
+
+        _make_retry_due(entity, "dailies")
         await entity.async_update_from_client()
-        await asyncio.gather(*entity._forecast_refresh_tasks.values())
-        self.assertEqual(dailies.refresh_requests, 2)
-        self.assertEqual(entity._forecast_retry_attempts["dailies"], 2)
-        self.assertEqual(
-            entity._forecast_retry_interval("dailies"),
-            tianqi_weather._FORECAST_RETRY_INTERVAL * 4,
-        )
+        await client.run_tasks()
+        self.assertEqual(dailies.refresh_requests, 3)
+        self.assertEqual(entity._forecast_retry_attempts["dailies"], 3)
 
-        entity._forecast_retry_attempts["dailies"] = 100
-        self.assertEqual(
-            entity._forecast_retry_interval("dailies"),
-            tianqi_weather._FORECAST_RETRY_MAX_INTERVAL,
+    async def test_config_entry_uses_entry_background_task(self) -> None:
+        dailies = _FakeCoordinator("dailies", last_update_success=False)
+
+        async def refresh() -> None:
+            dailies.refresh_requests += 1
+            dailies.last_update_success = True
+            client.data["dailies"] = [
+                {"fa": "00", "fi": "12/24", "fc": "22", "fd": "10"}
+            ]
+
+        dailies.async_request_refresh = refresh
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[dailies],
+            has_entry=True,
         )
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+
+        await entity.async_added_to_hass()
+        _make_retry_due(entity, "dailies")
+        await entity.async_update_from_client()
+        await client.run_tasks()
+
+        self.assertEqual(client.entry_bg_calls, 2)
+        self.assertEqual(client.hass_bg_calls, 0)
 
     async def test_missing_data_with_successful_coordinators_uses_background(
         self,
@@ -525,6 +585,13 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
         entity.async_write_ha_state = unittest.mock.MagicMock()
 
         await entity.async_added_to_hass()
+        await client.run_tasks()
+        self.assertEqual(dailies.refresh_requests, 0)
+        self.assertEqual(hourlies.refresh_requests, 0)
+
+        _make_retry_due(entity, "dailies")
+        _make_retry_due(entity, "hourlies")
+        await entity.async_update_from_client()
         await client.run_tasks()
 
         client.async_update_dailies.assert_not_awaited()
@@ -561,11 +628,14 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
 
         await entity.async_added_to_hass()
         self.assertEqual(entity._attr_extra_state_attributes["forecast"], [])
+        _make_retry_due(entity, "dailies")
+        await entity.async_update_from_client()
 
         await client.run_tasks()
 
         self.assertEqual(dailies.refresh_requests, 1)
         self.assertNotIn("dailies", entity._forecast_refresh_tasks)
+        self.assertEqual(entity._forecast_update_tasks, set())
         self.assertEqual(len(entity._attr_extra_state_attributes["forecast"]), 1)
         self.assertGreaterEqual(entity.async_write_ha_state.call_count, 2)
 
@@ -586,6 +656,8 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
         entity.async_write_ha_state = unittest.mock.MagicMock()
 
         await entity.async_added_to_hass()
+        _make_retry_due(entity, "dailies")
+        await entity.async_update_from_client()
         tasks = list(entity._forecast_refresh_tasks.values())
         self.assertEqual(len(tasks), 1)
 
@@ -595,6 +667,43 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity._forecast_refresh_tasks, {})
         await asyncio.gather(*tasks, return_exceptions=True)
         self.assertTrue(all(task.cancelled() for task in tasks))
+
+    async def test_removal_cancels_post_refresh_task(self) -> None:
+        dailies = _FakeCoordinator("dailies", last_update_success=False)
+        gate = asyncio.Event()
+
+        async def refresh() -> None:
+            dailies.refresh_requests += 1
+            dailies.last_update_success = True
+            client.data["dailies"] = [
+                {"fa": "00", "fi": "12/24", "fc": "22", "fd": "10"}
+            ]
+
+        async def slow_update() -> None:
+            await gate.wait()
+
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[dailies],
+        )
+        dailies.async_request_refresh = refresh
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+        entity._async_update_after_forecast_refresh = slow_update
+
+        await entity.async_added_to_hass()
+        _make_retry_due(entity, "dailies")
+        await entity.async_update_from_client()
+        refresh_tasks = list(entity._forecast_refresh_tasks.values())
+        await asyncio.gather(*refresh_tasks)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        update_tasks = list(entity._forecast_update_tasks)
+        self.assertEqual(len(update_tasks), 1)
+
+        await entity.async_will_remove_from_hass()
+        await asyncio.gather(*update_tasks, return_exceptions=True)
+        self.assertTrue(all(task.cancelled() for task in update_tasks))
 
     async def test_fallback_forecast_fetch_error_does_not_fail_entity_add(self) -> None:
         client = _FakeClient(
@@ -646,6 +755,34 @@ class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(entity.added)
         self.assertNotIn(Platform.WEATHER, client.entities)
+
+    async def test_rollback_cancels_scheduled_retry_tasks(self) -> None:
+        dailies = _FakeCoordinator("dailies", last_update_success=False)
+        gate = asyncio.Event()
+
+        async def refresh() -> None:
+            dailies.refresh_requests += 1
+            await gate.wait()
+
+        dailies.async_request_refresh = refresh
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[dailies],
+        )
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+        entity._forecast_retry_at["dailies"] = -1e9
+        entity.async_forecast_hourly = AsyncMock(side_effect=RuntimeError("boom"))
+
+        with self.assertRaises(RuntimeError):
+            await entity.async_added_to_hass()
+
+        self.assertFalse(entity.added)
+        self.assertNotIn(Platform.WEATHER, client.entities)
+        self.assertEqual(entity._forecast_refresh_tasks, {})
+        self.assertEqual(entity._forecast_update_tasks, set())
+        await asyncio.gather(*client.tasks, return_exceptions=True)
+        self.assertTrue(all(task.cancelled() for task in client.tasks))
 
 
 if __name__ == "__main__":
