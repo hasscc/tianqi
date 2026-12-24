@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
@@ -43,6 +45,9 @@ from .client import TianqiClient
 from .const import HTTP_REFERER
 
 _LOGGER = logging.getLogger(__name__)
+
+# Minimum delay between background retries of a failed forecast coordinator.
+_FORECAST_RETRY_INTERVAL = 60.0
 
 
 async def async_setup_entry(
@@ -121,13 +126,69 @@ class WeatherEntity(BaseEntity):
         self._attr_native_visibility_unit = UnitOfLength.KILOMETERS
         self._attr_native_precipitation_unit = UnitOfLength.MILLIMETERS
         self.support_caiyun = client.config.get("caiyun")
+        self._forecast_refresh_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._forecast_retry_at: dict[str, float] = {}
 
     async def async_added_to_hass(self) -> None:
         """Run when the entity has been added to Home Assistant."""
         await super().async_added_to_hass()
+        await self.async_update_from_client()
         self.added = True
         self.client.entities[Platform.WEATHER] = self
-        await self.async_update_from_client()
+
+    def _schedule_forecast_refresh(self, name: str, coordinator: Any) -> None:
+        """Nudge a failed forecast coordinator without blocking state updates."""
+        task = self._forecast_refresh_tasks.get(name)
+        if task is not None and not task.done():
+            return
+        now = time.monotonic()
+        last = self._forecast_retry_at.get(name)
+        if last is not None and now - last < _FORECAST_RETRY_INTERVAL:
+            return
+        refresh = getattr(coordinator, "async_request_refresh", None)
+        if refresh is None:
+            return
+        self._forecast_retry_at[name] = now
+        task = self.hass.async_create_task(
+            refresh(), name=f"{self.entity_id} retry {name} forecast"
+        )
+        self._forecast_refresh_tasks[name] = task
+        task.add_done_callback(
+            lambda finished, _name=name: self._forecast_refresh_done(
+                _name, finished
+            )
+        )
+
+    def _forecast_refresh_done(self, name: str, task: asyncio.Task[Any]) -> None:
+        """Log unexpected failures of a background forecast retry."""
+        if task.cancelled():
+            return
+        if (exc := task.exception()) is not None:
+            _LOGGER.warning("Retrying %s forecast failed: %s", name, exc)
+
+    async def _async_ensure_forecast_data(self, name: str, updater: Any) -> bool:
+        """Ensure a forecast dataset is available without failing entity setup.
+
+        When the matching coordinator failed, nudge it in the background so a
+        transient outage recovers quickly without stalling entity setup or the
+        summary refresh behind repeated network timeouts.
+        """
+        if name in self.client.data:
+            return True
+        for coordinator in getattr(self.client, "coordinators", ()):
+            if coordinator.name == name and not coordinator.last_update_success:
+                self._schedule_forecast_refresh(name, coordinator)
+                return False
+        try:
+            await updater()
+        except Exception:  # noqa: BLE001 - tolerate unavailable forecast endpoint
+            _LOGGER.warning(
+                "Unable to fetch %s forecast; continuing without it",
+                name,
+                exc_info=True,
+            )
+            return False
+        return name in self.client.data
 
     async def async_update_from_client(self) -> None:
         """Refresh the entity from the data of the client."""
@@ -206,8 +267,10 @@ class WeatherEntity(BaseEntity):
         """Return the daily forecast in native units."""
         now = dt_util.now()
         forecasts: list[Forecast] = []
-        if "dailies" not in self.client.data:
-            await self.client.async_update_dailies()
+        if not await self._async_ensure_forecast_data(
+            "dailies", self.client.async_update_dailies
+        ):
+            return forecasts
         for item in self.client.data.get("dailies") or []:
             code = f"d{item.get('fa')}"
             if code not in ConditionCodes.__members__:
@@ -264,8 +327,10 @@ class WeatherEntity(BaseEntity):
                 self._attr_extra_state_attributes.setdefault(key, [])
 
         forecasts: list[Forecast] = []
-        if "hourlies" not in self.client.data:
-            await self.client.async_update_hourlies()
+        if not await self._async_ensure_forecast_data(
+            "hourlies", self.client.async_update_hourlies
+        ):
+            return forecasts
         for item in self.client.data.get("hourlies") or []:
             if len(forecasts) > 48:
                 break

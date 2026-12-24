@@ -266,7 +266,6 @@ class TianqiClient:
                 self._async_first_refresh(coordinator)
                 for coordinator in self.coordinators
             ),
-            return_exceptions=True,
         )
 
     async def _async_first_refresh(self, coordinator: DataUpdateCoordinator) -> None:

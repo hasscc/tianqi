@@ -1,0 +1,506 @@
+"""Regression tests for PR #16 retry, init, and weather setup handling."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import sys
+import types
+import unittest
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import TypedDict
+from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _ensure_module(name: str) -> types.ModuleType:
+    module = sys.modules.get(name)
+    if module is None:
+        module = types.ModuleType(name)
+        sys.modules[name] = module
+    return module
+
+
+def _install_stubs() -> None:
+    """Install minimal stubs when aiohttp or homeassistant is unavailable."""
+    if "aiohttp" not in sys.modules:
+        try:
+            importlib.import_module("aiohttp")
+        except ImportError:
+            aiohttp = _ensure_module("aiohttp")
+
+            class ClientError(Exception):
+                """Stub base client error."""
+
+            class ClientConnectionError(ClientError):
+                """Stub connection error."""
+
+            class ClientResponseError(ClientError):
+                """Stub response error with HTTP status."""
+
+                def __init__(self, status: int, message: str = "") -> None:
+                    super().__init__(f"{status} {message}")
+                    self.status = status
+
+            class ClientTimeout:
+                """Stub timeout config."""
+
+                def __init__(self, total: float | None = None, connect: float | None = None) -> None:
+                    self.total = total
+                    self.connect = connect
+
+            aiohttp.ClientError = ClientError
+            aiohttp.ClientConnectionError = ClientConnectionError
+            aiohttp.ClientResponseError = ClientResponseError
+            aiohttp.ClientTimeout = ClientTimeout
+
+    if "homeassistant" not in sys.modules:
+        try:
+            importlib.import_module("homeassistant")
+        except ImportError:
+            ha = _ensure_module("homeassistant")
+            ha.__path__ = []
+
+            config_entries = _ensure_module("homeassistant.config_entries")
+            config_entries.ConfigEntry = type("ConfigEntry", (), {})
+
+            const = _ensure_module("homeassistant.const")
+
+            class Platform(str, Enum):
+                BINARY_SENSOR = "binary_sensor"
+                SENSOR = "sensor"
+                WEATHER = "weather"
+
+            const.CONF_DOMAIN = "domain"
+            const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
+            const.PERCENTAGE = "%"
+            const.Platform = Platform
+            const.UnitOfLength = types.SimpleNamespace(KILOMETERS="km", MILLIMETERS="mm")
+            const.UnitOfPressure = types.SimpleNamespace(HPA="hPa")
+            const.UnitOfSpeed = types.SimpleNamespace(KILOMETERS_PER_HOUR="km/h")
+            const.UnitOfTemperature = types.SimpleNamespace(CELSIUS="°C")
+
+            core = _ensure_module("homeassistant.core")
+            core.HomeAssistant = type("HomeAssistant", (), {})
+            core.ServiceCall = type("ServiceCall", (), {})
+            core.SupportsResponse = types.SimpleNamespace(OPTIONAL="optional")
+            core.callback = lambda func: func
+
+            exceptions = _ensure_module("homeassistant.exceptions")
+
+            class IntegrationError(Exception):
+                """Stub integration error."""
+
+            exceptions.IntegrationError = IntegrationError
+
+            helpers = _ensure_module("homeassistant.helpers")
+            helpers.__path__ = []
+
+            aiohttp_client = _ensure_module("homeassistant.helpers.aiohttp_client")
+            aiohttp_client.async_get_clientsession = lambda hass, verify_ssl=False: None
+
+            device_registry = _ensure_module("homeassistant.helpers.device_registry")
+            device_registry.DeviceEntryType = types.SimpleNamespace(SERVICE="service")
+            device_registry.DeviceInfo = dict
+
+            discovery = _ensure_module("homeassistant.helpers.discovery")
+            discovery.async_load_platform = AsyncMock()
+
+            entity_platform = _ensure_module("homeassistant.helpers.entity_platform")
+            entity_platform.AddEntitiesCallback = object
+
+            typing_mod = _ensure_module("homeassistant.helpers.typing")
+            typing_mod.ConfigType = dict
+
+            update_coordinator = _ensure_module("homeassistant.helpers.update_coordinator")
+
+            class DataUpdateCoordinator:
+                def __init__(
+                    self,
+                    hass,
+                    logger,
+                    *,
+                    config_entry=None,
+                    name="",
+                    update_method=None,
+                    update_interval=None,
+                ) -> None:
+                    self.hass = hass
+                    self.logger = logger
+                    self.config_entry = config_entry
+                    self.name = name
+                    self.update_method = update_method
+                    self.update_interval = update_interval
+                    self.last_update_success = True
+                    self.last_exception = None
+                    self._listeners = []
+
+                def async_add_listener(self, update_callback):
+                    self._listeners.append(update_callback)
+
+                    def _remove():
+                        self._listeners.remove(update_callback)
+
+                    return _remove
+
+                async def async_config_entry_first_refresh(self):
+                    return None
+
+                async def async_refresh(self):
+                    return None
+
+            update_coordinator.DataUpdateCoordinator = DataUpdateCoordinator
+
+            components = _ensure_module("homeassistant.components")
+            components.__path__ = []
+
+            binary_sensor = _ensure_module("homeassistant.components.binary_sensor")
+            binary_sensor.BinarySensorDeviceClass = types.SimpleNamespace(PROBLEM="problem")
+
+            sensor = _ensure_module("homeassistant.components.sensor")
+            sensor.SensorDeviceClass = types.SimpleNamespace(
+                ATMOSPHERIC_PRESSURE="atmospheric_pressure",
+                DISTANCE="distance",
+                HUMIDITY="humidity",
+                PM25="pm25",
+                PRECIPITATION="precipitation",
+                TEMPERATURE="temperature",
+                WIND_SPEED="wind_speed",
+            )
+            sensor.SensorStateClass = types.SimpleNamespace(MEASUREMENT="measurement")
+
+            weather = _ensure_module("homeassistant.components.weather")
+            weather.ATTR_CONDITION_CLOUDY = "cloudy"
+            weather.ATTR_CONDITION_EXCEPTIONAL = "exceptional"
+            weather.ATTR_CONDITION_FOG = "fog"
+            weather.ATTR_CONDITION_HAIL = "hail"
+            weather.ATTR_CONDITION_LIGHTNING_RAINY = "lightning-rainy"
+            weather.ATTR_CONDITION_PARTLYCLOUDY = "partlycloudy"
+            weather.ATTR_CONDITION_POURING = "pouring"
+            weather.ATTR_CONDITION_RAINY = "rainy"
+            weather.ATTR_CONDITION_SNOWY = "snowy"
+            weather.ATTR_CONDITION_SNOWY_RAINY = "snowy-rainy"
+            weather.ATTR_CONDITION_SUNNY = "sunny"
+            weather.ATTR_CONDITION_WINDY = "windy"
+            class Forecast(TypedDict, total=False):
+                """Stub forecast TypedDict."""
+
+            weather.Forecast = Forecast
+            weather.WeatherEntityFeature = types.SimpleNamespace(
+                FORECAST_DAILY=1,
+                FORECAST_HOURLY=2,
+            )
+
+            class WeatherEntity:
+                async def async_added_to_hass(self) -> None:
+                    return None
+
+                def async_write_ha_state(self) -> None:
+                    return None
+
+            weather.WeatherEntity = WeatherEntity
+
+            util = _ensure_module("homeassistant.util")
+            util.__path__ = []
+            dt_util = _ensure_module("homeassistant.util.dt")
+            dt_util.now = lambda: datetime(2026, 12, 24, 9, 0, 0)
+            util.dt = dt_util
+            util.slugify = lambda text: str(text).lower().replace(" ", "_")
+
+    if "voluptuous" not in sys.modules:
+        try:
+            importlib.import_module("voluptuous")
+        except ImportError:
+            vol = _ensure_module("voluptuous")
+            vol.ALLOW_EXTRA = "allow_extra"
+            vol.Schema = lambda schema, extra=None: schema
+
+
+_install_stubs()
+
+import aiohttp  # noqa: E402
+from homeassistant.const import Platform  # noqa: E402
+
+from custom_components.tianqi import api as tianqi_api  # noqa: E402
+from custom_components.tianqi.client import TianqiClient  # noqa: E402
+from custom_components.tianqi import weather as tianqi_weather  # noqa: E402
+from custom_components.tianqi.weather import WeatherEntity  # noqa: E402
+
+
+class _FakeCoordinator:
+    def __init__(self, name: str, last_update_success: bool = True) -> None:
+        self.name = name
+        self.last_update_success = last_update_success
+        self.listeners = []
+        self.refresh_requests = 0
+
+    def async_add_listener(self, cb):
+        self.listeners.append(cb)
+        return lambda: self.listeners.remove(cb)
+
+    async def async_config_entry_first_refresh(self):
+        return None
+
+    async def async_refresh(self):
+        return None
+
+    async def async_request_refresh(self):
+        self.refresh_requests += 1
+
+
+class _FakeClient:
+    def __init__(self, data=None, coordinators=(), caiyun=False) -> None:
+        self.hass = types.SimpleNamespace(
+            config=types.SimpleNamespace(location_name="demo"),
+            async_create_task=lambda coro, name=None: asyncio.create_task(
+                coro, name=name
+            ),
+        )
+        self.station_code = "demo"
+        self.station_name = "Demo"
+        self.entry_id = "entry1"
+        self.device_info = {}
+        self.area_id = "101010100"
+        self.config = {"caiyun": caiyun}
+        self.data = {} if data is None else dict(data)
+        self.entities = {}
+        self.coordinators = list(coordinators)
+        self.async_update_dailies = AsyncMock()
+        self.async_update_hourlies = AsyncMock()
+
+
+def _make_response_error(status: int) -> aiohttp.ClientResponseError:
+    try:
+        return aiohttp.ClientResponseError(status)
+    except TypeError:
+        return aiohttp.ClientResponseError(
+            request_info=None, history=(), status=status, message=""
+        )
+
+
+class TestAiohttpRetry(unittest.IsolatedAsyncioTestCase):
+    async def test_connection_error_retries_then_succeeds(self) -> None:
+        calls = 0
+
+        @tianqi_api.aiohttp_retry()
+        async def flaky() -> str:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise aiohttp.ClientConnectionError("temporary reset")
+            return "ok"
+
+        with patch.object(tianqi_api.asyncio, "sleep", new_callable=AsyncMock) as sleep_mock:
+            result = await flaky()
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(calls, 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.5, 1.0])
+
+    async def test_timeout_error_stops_after_three_attempts(self) -> None:
+        calls = 0
+
+        @tianqi_api.aiohttp_retry()
+        async def always_timeout() -> str:
+            nonlocal calls
+            calls += 1
+            raise TimeoutError("timed out")
+
+        with patch.object(tianqi_api.asyncio, "sleep", new_callable=AsyncMock) as sleep_mock:
+            with self.assertRaises(TimeoutError):
+                await always_timeout()
+
+        self.assertEqual(calls, 3)
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [0.5, 1.0])
+
+    async def test_http_404_is_not_retried(self) -> None:
+        calls = 0
+
+        @tianqi_api.aiohttp_retry()
+        async def not_found() -> str:
+            nonlocal calls
+            calls += 1
+            raise _make_response_error(404)
+
+        with patch.object(tianqi_api.asyncio, "sleep", new_callable=AsyncMock) as sleep_mock:
+            with self.assertRaises(aiohttp.ClientResponseError):
+                await not_found()
+
+        self.assertEqual(calls, 1)
+        sleep_mock.assert_not_called()
+
+    async def test_http_503_is_retried(self) -> None:
+        calls = 0
+
+        @tianqi_api.aiohttp_retry()
+        async def unavailable() -> str:
+            nonlocal calls
+            calls += 1
+            if calls < 2:
+                raise _make_response_error(503)
+            return "recovered"
+
+        with patch.object(tianqi_api.asyncio, "sleep", new_callable=AsyncMock) as sleep_mock:
+            result = await unavailable()
+
+        self.assertEqual(result, "recovered")
+        self.assertEqual(calls, 2)
+        sleep_mock.assert_awaited_once_with(0.5)
+
+
+class TestClientAsyncInit(unittest.IsolatedAsyncioTestCase):
+    def _make_bare_client(self, coordinators):
+        client = object.__new__(TianqiClient)
+        client.station = types.SimpleNamespace(area_id="101010100")
+        client.entry = object()
+        client.coordinators = coordinators
+        client._remove_listeners = []
+        return client
+
+    async def test_init_tolerates_single_failure_and_runs_concurrently(self) -> None:
+        first_started = asyncio.Event()
+        second_started = asyncio.Event()
+        done: list[str] = []
+
+        c1 = _FakeCoordinator("alarms")
+        c2 = _FakeCoordinator("summary")
+
+        async def fail_first():
+            first_started.set()
+            await second_started.wait()
+            raise RuntimeError("boom")
+
+        async def succeed_second():
+            second_started.set()
+            await first_started.wait()
+            done.append("summary")
+
+        c1.async_config_entry_first_refresh = fail_first
+        c2.async_config_entry_first_refresh = succeed_second
+
+        client = self._make_bare_client([c1, c2])
+        await asyncio.wait_for(client.async_init(), timeout=1.0)
+
+        self.assertEqual(done, ["summary"])
+        self.assertEqual(len(client._remove_listeners), 2)
+
+    async def test_init_propagates_cancelled_error(self) -> None:
+        c1 = _FakeCoordinator("alarms")
+
+        async def cancel_first():
+            raise asyncio.CancelledError()
+
+        c1.async_config_entry_first_refresh = cancel_first
+
+        client = self._make_bare_client([c1])
+        with self.assertRaises(asyncio.CancelledError):
+            await client.async_init()
+
+
+class TestWeatherEntitySetupResilience(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_coordinator_is_nudged_in_background(self) -> None:
+        dailies = _FakeCoordinator("dailies", last_update_success=False)
+        hourlies = _FakeCoordinator("hourlies", last_update_success=False)
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[dailies, hourlies],
+            caiyun=True,
+        )
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+
+        await entity.async_added_to_hass()
+        await asyncio.gather(*entity._forecast_refresh_tasks.values())
+
+        self.assertTrue(entity.added)
+        self.assertIs(client.entities[Platform.WEATHER], entity)
+        client.async_update_dailies.assert_not_awaited()
+        client.async_update_hourlies.assert_not_awaited()
+        self.assertEqual(dailies.refresh_requests, 1)
+        self.assertEqual(hourlies.refresh_requests, 1)
+        self.assertEqual(entity._attr_extra_state_attributes["forecast"], [])
+        self.assertEqual(entity._attr_extra_state_attributes["hourly_temperature"], [])
+        entity.async_write_ha_state.assert_called_once()
+
+    async def test_background_retry_is_throttled(self) -> None:
+        dailies = _FakeCoordinator("dailies", last_update_success=False)
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[dailies],
+        )
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+
+        await entity.async_added_to_hass()
+        await asyncio.gather(*entity._forecast_refresh_tasks.values())
+        await entity.async_update_from_client()
+        self.assertEqual(dailies.refresh_requests, 1)
+
+        entity._forecast_retry_at["dailies"] -= (
+            tianqi_weather._FORECAST_RETRY_INTERVAL + 1
+        )
+        await entity.async_update_from_client()
+        await asyncio.gather(*entity._forecast_refresh_tasks.values())
+        self.assertEqual(dailies.refresh_requests, 2)
+
+    async def test_fallback_forecast_fetch_error_does_not_fail_entity_add(self) -> None:
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[
+                _FakeCoordinator("dailies", last_update_success=True),
+                _FakeCoordinator("hourlies", last_update_success=True),
+            ],
+            caiyun=True,
+        )
+        client.async_update_dailies.side_effect = TimeoutError("dailies down")
+        client.async_update_hourlies.side_effect = aiohttp.ClientConnectionError("hourlies down")
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+
+        await entity.async_added_to_hass()
+
+        self.assertTrue(entity.added)
+        self.assertIs(client.entities[Platform.WEATHER], entity)
+        client.async_update_dailies.assert_awaited_once()
+        client.async_update_hourlies.assert_awaited_once()
+        self.assertEqual(entity._attr_extra_state_attributes["forecast"], [])
+        entity.async_write_ha_state.assert_called_once()
+
+    async def test_later_forecast_data_is_picked_up_even_if_coordinator_not_yet_ok(self) -> None:
+        client = _FakeClient(
+            data={"dataSK": {"weathercode": "d00", "temp": "20"}},
+            coordinators=[_FakeCoordinator("dailies", last_update_success=False)],
+            caiyun=True,
+        )
+        entity = WeatherEntity(client)
+        entity.async_write_ha_state = unittest.mock.MagicMock()
+
+        await entity.async_added_to_hass()
+        self.assertEqual(entity._attr_extra_state_attributes["forecast"], [])
+
+        client.data["dailies"] = [
+            {"fa": "00", "fi": "12/24", "fc": "22", "fd": "10", "fn": "50", "fe": "东风"}
+        ]
+        await entity.async_update_from_client()
+        self.assertEqual(len(entity._attr_extra_state_attributes["forecast"]), 1)
+        client.async_update_dailies.assert_not_awaited()
+
+    async def test_added_and_registry_not_set_when_update_raises(self) -> None:
+        client = _FakeClient(data={"dataSK": {"weathercode": "d00"}})
+        entity = WeatherEntity(client)
+        entity.async_update_from_client = AsyncMock(side_effect=RuntimeError("unexpected"))
+
+        with self.assertRaises(RuntimeError):
+            await entity.async_added_to_hass()
+
+        self.assertFalse(entity.added)
+        self.assertNotIn(Platform.WEATHER, client.entities)
+
+
+if __name__ == "__main__":
+    unittest.main()
