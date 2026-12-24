@@ -7,6 +7,7 @@ import logging
 import time
 from datetime import datetime, timedelta
 from enum import Enum
+from functools import partial
 from typing import Any
 
 from homeassistant.components.weather import (
@@ -46,8 +47,10 @@ from .const import HTTP_REFERER
 
 _LOGGER = logging.getLogger(__name__)
 
-# Minimum delay between background retries of a failed forecast coordinator.
+# Background retries of a failed forecast coordinator start quickly, then back
+# off up to a cap so a permanently broken endpoint is not hammered forever.
 _FORECAST_RETRY_INTERVAL = 60.0
+_FORECAST_RETRY_MAX_INTERVAL = 600.0
 
 
 async def async_setup_entry(
@@ -128,6 +131,7 @@ class WeatherEntity(BaseEntity):
         self.support_caiyun = client.config.get("caiyun")
         self._forecast_refresh_tasks: dict[str, asyncio.Task[Any]] = {}
         self._forecast_retry_at: dict[str, float] = {}
+        self._forecast_retry_attempts: dict[str, int] = {}
 
     async def async_added_to_hass(self) -> None:
         """Run when the entity has been added to Home Assistant."""
@@ -136,6 +140,14 @@ class WeatherEntity(BaseEntity):
         self.added = True
         self.client.entities[Platform.WEATHER] = self
 
+    def _forecast_retry_interval(self, name: str) -> float:
+        """Return the current backoff delay for a forecast coordinator."""
+        attempts = self._forecast_retry_attempts.get(name, 0)
+        return min(
+            _FORECAST_RETRY_INTERVAL * (2**attempts),
+            _FORECAST_RETRY_MAX_INTERVAL,
+        )
+
     def _schedule_forecast_refresh(self, name: str, coordinator: Any) -> None:
         """Nudge a failed forecast coordinator without blocking state updates."""
         task = self._forecast_refresh_tasks.get(name)
@@ -143,40 +155,74 @@ class WeatherEntity(BaseEntity):
             return
         now = time.monotonic()
         last = self._forecast_retry_at.get(name)
-        if last is not None and now - last < _FORECAST_RETRY_INTERVAL:
+        if last is not None and now - last < self._forecast_retry_interval(name):
             return
         refresh = getattr(coordinator, "async_request_refresh", None)
         if refresh is None:
             return
         self._forecast_retry_at[name] = now
+        self._forecast_retry_attempts[name] = (
+            self._forecast_retry_attempts.get(name, 0) + 1
+        )
         task = self.hass.async_create_task(
             refresh(), name=f"{self.entity_id} retry {name} forecast"
         )
         self._forecast_refresh_tasks[name] = task
         task.add_done_callback(
-            lambda finished, _name=name: self._forecast_refresh_done(
-                _name, finished
-            )
+            partial(self._forecast_refresh_done, name, coordinator)
         )
 
-    def _forecast_refresh_done(self, name: str, task: asyncio.Task[Any]) -> None:
-        """Log unexpected failures of a background forecast retry."""
+    def _forecast_refresh_done(
+        self, name: str, coordinator: Any, task: asyncio.Task[Any]
+    ) -> None:
+        """Log failures and refresh the entity when forecast data recovers."""
+        if self._forecast_refresh_tasks.get(name) is task:
+            self._forecast_refresh_tasks.pop(name, None)
         if task.cancelled():
             return
         if (exc := task.exception()) is not None:
             _LOGGER.warning("Retrying %s forecast failed: %s", name, exc)
+            return
+        if not self.added:
+            return
+        if not coordinator.last_update_success or name not in self.client.data:
+            return
+        self._forecast_retry_attempts.pop(name, None)
+        self.hass.async_create_task(
+            self._async_update_after_forecast_refresh(),
+            name=f"{self.entity_id} refresh after {name} forecast",
+        )
+
+    async def _async_update_after_forecast_refresh(self) -> None:
+        """Refresh weather state after a background forecast retry succeeds."""
+        if self.added:
+            await self.async_update_from_client()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel pending background forecast retries."""
+        self.added = False
+        tasks = list(self._forecast_refresh_tasks.values())
+        self._forecast_refresh_tasks.clear()
+        self._forecast_retry_at.clear()
+        self._forecast_retry_attempts.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await super().async_will_remove_from_hass()
 
     async def _async_ensure_forecast_data(self, name: str, updater: Any) -> bool:
         """Ensure a forecast dataset is available without failing entity setup.
 
-        When the matching coordinator failed, nudge it in the background so a
-        transient outage recovers quickly without stalling entity setup or the
-        summary refresh behind repeated network timeouts.
+        When a matching coordinator exists, nudge it in the background even if
+        its last refresh reported success: the endpoint can return a page
+        without the expected forecast JSON. Never fetch synchronously here, so
+        entity setup and the summary refresh cannot be stalled by the endpoint.
         """
         if name in self.client.data:
+            self._forecast_retry_attempts.pop(name, None)
             return True
         for coordinator in getattr(self.client, "coordinators", ()):
-            if coordinator.name == name and not coordinator.last_update_success:
+            if coordinator.name == name:
                 self._schedule_forecast_refresh(name, coordinator)
                 return False
         try:

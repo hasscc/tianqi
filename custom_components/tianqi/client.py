@@ -20,6 +20,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -269,12 +270,16 @@ class TianqiClient:
         )
 
     async def _async_first_refresh(self, coordinator: DataUpdateCoordinator) -> None:
-        """Refresh one coordinator, logging instead of raising on failure."""
+        """Refresh one coordinator, logging transient failures."""
         try:
             if self.entry is not None:
                 await coordinator.async_config_entry_first_refresh()
             else:
                 await coordinator.async_refresh()
+        except (ConfigEntryAuthFailed, ConfigEntryError):
+            # These need to abort setup or start reauthentication, they are not
+            # transient endpoint failures.
+            raise
         except Exception:  # noqa: BLE001 - one endpoint must not fail setup
             _LOGGER.warning(
                 "Initial refresh of %s failed; retrying on schedule",
