@@ -49,8 +49,8 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-RE_DATA_SK = re.compile(r"dataSK\s*=\s*({.*?})\s*;", re.DOTALL)
-RE_DATA_ZS = re.compile(r"dataZS\s*=\s*({.*?})\s*;", re.DOTALL)
+RE_DATA_SK = re.compile(r"dataSK\s*=\s*({.*?})\s*(?:;|\Z)", re.DOTALL)
+RE_DATA_ZS = re.compile(r"dataZS\s*=\s*({.*?})\s*(?:;|\Z)", re.DOTALL)
 RE_ALARMS = re.compile(r"var alarmDZ\w*\s*=\s*({.*})", re.DOTALL)
 RE_DAILIES = re.compile(r"fc\s*=\s*({.*})", re.DOTALL)
 RE_HOURLIES = re.compile(r"fc180\s*=\s*({.*})", re.DOTALL)
@@ -403,12 +403,50 @@ class TianqiClient:
         else:
             self.data.pop("summary_text", None)
 
-        if match := RE_DATA_SK.search(text):
-            self.data["dataSK"] = json.loads(match.group(1)) or {}
-            self.push_state(self.decode(self.data["dataSK"]))
+        match = RE_DATA_SK.search(text) if status == 200 else None
 
-        if match := RE_DATA_ZS.search(text):
-            self.data["dataZS"] = (json.loads(match.group(1)) or {}).get("zs") or {}
+        # weather_index 异常或缺少 dataSK 时，回退到 sk_2d 实况接口
+        if status != 200 or not match:
+            _LOGGER.warning(
+                "weather_index/%s.html status=%s, dataSK missing; "
+                "falling back to sk_2d/%s.html",
+                area_id,
+                status,
+                area_id,
+            )
+            status_sk, text_sk = await self.async_fetch(f"sk_2d/{area_id}.html")
+            match_sk = RE_DATA_SK.search(text_sk)
+            if status_sk == 200 and match_sk:
+                match = match_sk
+                self.data.pop("summary_text", None)
+                _LOGGER.info("Using sk_2d/%s.html as dataSK fallback", area_id)
+            else:
+                _LOGGER.warning(
+                    "Fallback sk_2d/%s.html failed: status=%s",
+                    area_id,
+                    status_sk,
+                )
+
+        if match:
+            try:
+                self.data["dataSK"] = json.loads(match.group(1)) or {}
+                self.push_state(self.decode(self.data["dataSK"]))
+            except ValueError as exc:
+                _LOGGER.warning("Invalid dataSK JSON for %s: %s", area_id, exc)
+        else:
+            _LOGGER.warning(
+                "Still no dataSK for %s; response prefix: %s",
+                area_id,
+                text[:200],
+            )
+
+        if match_zs := RE_DATA_ZS.search(text):
+            try:
+                self.data["dataZS"] = (
+                    json.loads(match_zs.group(1)) or {}
+                ).get("zs") or {}
+            except ValueError as exc:
+                _LOGGER.warning("Invalid dataZS JSON for %s: %s", area_id, exc)
 
         return self.data
 
