@@ -6,7 +6,7 @@ import logging
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity as BaseEntity
-from homeassistant.const import Platform
+from homeassistant.const import Platform, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
@@ -74,5 +74,9 @@ class SensorEntity(XEntity, BaseEntity):
     @callback
     def async_restore_last_state(self, state: str, attrs: dict[str, Any]) -> None:
         """Restore the previous state."""
-        self._attr_native_value = attrs.get(self._name, state)
+        restored = attrs.get(self._name, state)
+        if restored in (None, STATE_UNAVAILABLE, STATE_UNKNOWN):
+            self._attr_native_value = None
+        else:
+            self._attr_native_value = restored
         self._attr_extra_state_attributes.update(attrs)

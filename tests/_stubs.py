@@ -87,6 +87,8 @@ def install_stubs() -> None:
             const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
             const.PERCENTAGE = "%"
             const.Platform = Platform
+            const.STATE_UNAVAILABLE = "unavailable"
+            const.STATE_UNKNOWN = "unknown"
             const.UnitOfLength = types.SimpleNamespace(KILOMETERS="km", MILLIMETERS="mm")
             const.UnitOfPressure = types.SimpleNamespace(HPA="hPa")
             const.UnitOfSpeed = types.SimpleNamespace(KILOMETERS_PER_HOUR="km/h")
@@ -133,8 +135,16 @@ def install_stubs() -> None:
             entity_platform = _ensure_module("homeassistant.helpers.entity_platform")
             entity_platform.AddEntitiesCallback = object
 
+            restore_state = _ensure_module("homeassistant.helpers.restore_state")
+
+            class RestoreEntity:
+                """Stub restore entity."""
+
+            restore_state.RestoreEntity = RestoreEntity
+
             typing_mod = _ensure_module("homeassistant.helpers.typing")
             typing_mod.ConfigType = dict
+            typing_mod.StateType = object
 
             update_coordinator = _ensure_module("homeassistant.helpers.update_coordinator")
 
@@ -192,6 +202,11 @@ def install_stubs() -> None:
                 WIND_SPEED="wind_speed",
             )
             sensor.SensorStateClass = types.SimpleNamespace(MEASUREMENT="measurement")
+
+            class SensorEntity:
+                """Stub sensor entity."""
+
+            sensor.SensorEntity = SensorEntity
 
             weather = _ensure_module("homeassistant.components.weather")
             weather.ATTR_CONDITION_CLOUDY = "cloudy"
