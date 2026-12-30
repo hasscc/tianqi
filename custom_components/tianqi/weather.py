@@ -105,6 +105,29 @@ def _as_float(value: Any, unit: str = "") -> float | None:
         return None
 
 
+def _forecast_datetime(
+    now: datetime, month: int, day: int, hour: int = 0
+) -> datetime:
+    """Return the forecast datetime in the year closest to now.
+
+    Daily forecasts only carry the month and day, so dates around New Year
+    would otherwise be resolved into the past.
+    """
+    moment = now.replace(
+        month=month,
+        day=day,
+        hour=hour,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    if moment - now > timedelta(days=183):
+        moment = moment.replace(year=moment.year - 1)
+    elif now - moment > timedelta(days=183):
+        moment = moment.replace(year=moment.year + 1)
+    return moment
+
+
 class TianqiForecast(Forecast, total=False):
     """Forecast with the extra attribute used by the caiyun card."""
 
@@ -366,15 +389,9 @@ class WeatherEntity(BaseEntity):
             today = now.strftime("%m/%d").replace("/0", "/").lstrip("0")
             is_today = day_of_month == today
             try:
-                day = datetime.strptime(day_of_month, "%m/%d")
-                moment = now.replace(
-                    month=day.month,
-                    day=day.day,
-                    hour=0,
-                    minute=0,
-                    second=0,
-                    microsecond=0,
-                )
+                # A leap year avoids the deprecated year-less month/day parse.
+                day = datetime.strptime(f"2000/{day_of_month}", "%Y/%m/%d")
+                moment = _forecast_datetime(now, day.month, day.day)
                 row["datetime"] = moment
             except (TypeError, ValueError):
                 continue
@@ -406,6 +423,7 @@ class WeatherEntity(BaseEntity):
     async def async_forecast_hourly(self) -> list[Forecast] | None:
         """Return the hourly forecast in native units."""
         forecasts: list[Forecast] = []
+        now = dt_util.now()
         if not await self._async_ensure_forecast_data(
             "hourlies", self.client.async_update_hourlies
         ):
@@ -430,7 +448,8 @@ class WeatherEntity(BaseEntity):
                 row["native_precipitation"] = observed.get("rain")
             try:
                 day = datetime.strptime(stamp, "%Y%m%d%H%M")
-                moment = dt_util.now().replace(
+                moment = now.replace(
+                    year=day.year,
                     month=day.month,
                     day=day.day,
                     hour=day.hour,
@@ -441,7 +460,7 @@ class WeatherEntity(BaseEntity):
                 row["datetime"] = moment
             except (TypeError, ValueError):
                 continue
-            if dt_util.now() - moment > timedelta(hours=1.5):
+            if now - moment > timedelta(hours=1.5):
                 continue
             if (humidity := _as_float(item.get("je"))) is not None:
                 row["humidity"] = humidity
